@@ -1,8 +1,9 @@
 import pygame
 import math
 import random
-import csv
-
+from mlp_module import Self_Driving
+import torch
+import numpy as np
 # --- SETUP ---
 pygame.init()
 WIDTH, HEIGHT = 800, 600
@@ -10,6 +11,10 @@ screen = pygame.display.set_mode((WIDTH, HEIGHT))
 clock = pygame.time.Clock()
 training_data = []
 record_data = True
+
+# --- MODEL IMPORT ---
+model = Self_Driving()
+model.load_state_dict(torch.load('self_driving.pt'))
 
 # --- COLORS ---
 BLACK = (0, 0, 0)
@@ -191,75 +196,6 @@ player = Car(50, 300) # Start on left
 obstacles, target = generate_level()
 running = True
 
-def get_teacher_steering(car, target_pos, obstacles, sensors):
-    # 1. ATTRACTION VECTOR (To Goal)
-    # Vector form Car -> Target
-    dx = target_pos[0] - car.x
-    dy = target_pos[1] - car.y
-    dist_to_target = math.hypot(dx, dy)
-    
-    # Normalize and scale (Base attraction force)
-    # We want a constant pull towards the goal
-    if dist_to_target > 0:
-        goal_vec_x = (dx / dist_to_target) * 1.0 
-        goal_vec_y = (dy / dist_to_target) * 1.0
-    else:
-        goal_vec_x, goal_vec_y = 0, 0
-
-    # 2. REPULSION VECTORS (From Sensors)
-    repulsion_x = 0
-    repulsion_y = 0
-    
-    # sensors should be a list of (distance, hit_point) for each ray
-    # We assume you have 5 rays at angles [-60, -30, 0, 30, 60] relative to car
-    sensor_angles = [-60, -30, 0, 30, 60]
-    
-    for i, (dist, _) in enumerate(sensors):
-        # Only repel if obstacle is close (e.g., < 100 pixels)
-        if dist < 100:
-            # Calculate repulsion strength (Inverse Square Law works best)
-            # The closer the wall, the drastically stronger the push
-            strength = 3000 / (dist ** 2)
-            
-            # Calculate the angle of this specific ray in WORLD space
-            # (Car Angle + Sensor Relative Angle)
-            ray_angle_rad = math.radians(car.angle + sensor_angles[i])
-            
-            # Vector points OPPOSITE to the ray (pushing car away)
-            # Note: math.cos(angle + pi) is just -math.cos(angle)
-            rep_vec_x = -math.cos(ray_angle_rad) * strength
-            # y is usually flipped in Pygame, so we simply subtract or add carefully.
-            # If ray goes DOWN (positive y), we want to push UP (negative y).
-            rep_vec_y = math.sin(ray_angle_rad) * strength 
-            
-            repulsion_x += rep_vec_x
-            repulsion_y += rep_vec_y
-
-    # 3. SUMMATION (The "Net Force")
-    final_x = goal_vec_x + repulsion_x
-    final_y = goal_vec_y + repulsion_y
-    
-    # 4. CONVERT TO STEERING ANGLE
-    # We have a desired vector (final_x, final_y). 
-    # We need to turn the car's "nose" to face this vector.
-    
-    desired_angle_rad = math.atan2(-final_y, final_x) # -y because pygame
-    desired_angle_deg = math.degrees(desired_angle_rad)
-    
-    # Calculate difference between current heading and desired heading
-    angle_diff = desired_angle_deg - car.angle
-    
-    # Normalize angle to [-180, 180] so we don't turn 350 degrees left instead of 10 right
-    angle_diff = (angle_diff + 180) % 360 - 180
-    
-    # 5. SIMPLE P-CONTROLLER
-    # If angle_diff is positive, turn LEFT. If negative, turn RIGHT.
-    if angle_diff > 5:
-        return 1  # Turn Left
-    elif angle_diff < -5:
-        return -1 # Turn Right
-    else:
-        return 0  # Go Straight
 
 while running:
     # 1. INPUTS
@@ -273,36 +209,21 @@ while running:
 
 
     sensor_data = player.cast_rays(obstacles,WIDTH,HEIGHT)
-
-    steering_command = get_teacher_steering(player, target, obstacles,sensor_data)
-
-    if record_data and player.alive:
-    # A. Extract & Normalize Sensor Distances (0 to 1)
-    # sensor_data is [(dist, pt), ...] -> we just want dist / 1000
-        row = [ (s[0] / 1000.0) for s in sensor_data ]
+    row = [ (s[0] / 1000.0) for s in sensor_data ]
     
-    # B. Calculate & Normalize Target Angle (-1 to 1)
-    # We need the same angle math again to save it as a feature
-        dx = target[0] - player.x
-        dy = target[1] - player.y
-        rad = math.atan2(-dy, dx) # Target global angle
-        global_deg = math.degrees(rad)
-    # Diff relative to car heading
-        angle_diff = (global_deg - player.angle + 180) % 360 - 180
+    dx = target[0] - player.x
+    dy = target[1] - player.y
+    rad = math.atan2(-dy, dx) # Target global angle
+    global_deg = math.degrees(rad)
+    angle_diff = (global_deg - player.angle + 180) % 360 - 180
+    normalized_angle = angle_diff / 180.0
+    row.append(normalized_angle)
     
-    # Normalize: -1 (Left), 0 (Straight), 1 (Right)
-        normalized_angle = angle_diff / 180.0
-        row.append(normalized_angle)
-    
-    # C. Append the Label (Action)
-    # steering_command is -1, 0, or 1
-        row.append(steering_command)
-    
-    # D. Save to memory
-        training_data.append(row)
-
+    my_tensor = torch.tensor(row, dtype=torch.float32)
+    inter_tensor = model.forward(my_tensor)
+    steering_command = np.argmax(inter_tensor.detach().numpy()) - 1
     if player.alive:
-        player.angle += 5*steering_command
+        player.angle += 5*steering_command 
         player.speed = 2
         player.move()
     else:
@@ -334,14 +255,3 @@ while running:
     clock.tick(60)
 
 pygame.quit()
-
-# SAVE TO CSV
-print(f"Recording finished. Saving {len(training_data)} samples...")
-
-with open('self_driving_data.csv', 'w', newline='') as f:
-    writer = csv.writer(f)
-    # Optional: Write Header
-    writer.writerow(["Ray1", "Ray2", "Ray3", "Ray4", "Ray5", "TargetAngle", "Action"])
-    writer.writerows(training_data)
-
-print("Data saved to self_driving_data.csv!")
